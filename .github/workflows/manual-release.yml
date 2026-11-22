@@ -1,0 +1,174 @@
+name: Manual Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_title:
+        description: "Custom Release Title (leave empty to generate via LLM; if provided, LLM call is bypassed)"
+        required: false
+        type: string
+      release_channel:
+        description: "Release Channel"
+        required: true
+        default: "stable"
+        type: choice
+        options:
+          - stable
+          - alpha
+          - beta
+      bump_type:
+        description: "SemVer Increment Type"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+      dispatch_deployment:
+        description: "Optional Side-Effect: Trigger deployment repo after release"
+        required: false
+        default: true
+        type: boolean
+      dry_run:
+        description: "Dry Run (simulate version calculation without publishing tag or release)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Cut Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node Runtime
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      # ---------------------------------------------------------
+      # 1. Resolve Release Title (Fail-Closed with Manual Bypass)
+      # ---------------------------------------------------------
+      - name: Resolve Release Title
+        id: title_resolver
+        env:
+          USER_CUSTOM_TITLE: ${{ inputs.release_title }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          if [ -n "$USER_CUSTOM_TITLE" ]; then
+            echo "[info] User provided custom title. Bypassing LLM call."
+            echo "final_title<<EOF" >> "$GITHUB_OUTPUT"
+            echo "$USER_CUSTOM_TITLE" >> "$GITHUB_OUTPUT"
+            echo "EOF" >> "$GITHUB_OUTPUT"
+          else
+            echo "[info] Custom title empty. Invoking LLM for release title synthesis..."
+            if [ -z "$OPENROUTER_API_KEY" ]; then
+              echo "[error] OPENROUTER_API_KEY is not configured and no custom title was provided." >&2
+              echo "[error] Fail-closed: release aborted. Please provide a custom title or set the secret." >&2
+              exit 1
+            fi
+
+            set -e
+            AI_TITLE=$(node .github/scripts/generate-release-title.js)
+
+            if [ -z "$AI_TITLE" ]; then
+              echo "[error] LLM failed to produce a valid release title." >&2
+              exit 1
+            fi
+
+            echo "[info] LLM title generated successfully."
+            echo "final_title<<EOF" >> "$GITHUB_OUTPUT"
+            echo "$AI_TITLE" >> "$GITHUB_OUTPUT"
+            echo "EOF" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ---------------------------------------------------------
+      # 2. Determine Next Semantic Version
+      # ---------------------------------------------------------
+      - name: Calculate Next Version
+        id: bump
+        run: |
+          PRERELEASE_FLAG=""
+          if [ "${{ inputs.release_channel }}" != "stable" ]; then
+            PRERELEASE_FLAG="--prerelease ${{ inputs.release_channel }}"
+          fi
+
+          BUMP_FLAG=""
+          if [ "${{ inputs.bump_type }}" != "auto" ]; then
+            BUMP_FLAG="--release-as ${{ inputs.bump_type }}"
+          fi
+
+          npx -y commit-and-tag-version $PRERELEASE_FLAG $BUMP_FLAG --skip.commit --skip.tag
+
+          if [ -f "package.json" ]; then
+            RESOLVED_VERSION=$(node -p "require('./package.json').version")
+          elif [ -f "VERSION" ]; then
+            RESOLVED_VERSION=$(cat VERSION | tr -d '[:space:]')
+          else
+            echo "[error] Neither package.json nor VERSION found!" >&2
+            exit 1
+          fi
+
+          RESOLVED_TAG="v${RESOLVED_VERSION#v}"
+          echo "tag_name=$RESOLVED_TAG" >> "$GITHUB_OUTPUT"
+          echo "[info] Target Release Tag: $RESOLVED_TAG"
+
+      # ---------------------------------------------------------
+      # 3. Create Tag and Publish Official GitHub Release
+      # ---------------------------------------------------------
+      - name: Push Git Tag
+        if: ${{ !inputs.dry_run }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${{ steps.bump.outputs.tag_name }}" -m "Release ${{ steps.bump.outputs.tag_name }}"
+          git push origin "${{ steps.bump.outputs.tag_name }}"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish Official GitHub Release
+        if: ${{ !inputs.dry_run }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.bump.outputs.tag_name }}
+          name: "${{ steps.bump.outputs.tag_name }} - ${{ steps.title_resolver.outputs.final_title }}"
+          generate_release_notes: true
+          prerelease: ${{ inputs.release_channel != 'stable' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # ---------------------------------------------------------
+      # 4. Optional Side-Effect: Dispatch to GitOps Deployment Repo
+      # ---------------------------------------------------------
+      - name: Dispatch Deployment Event (Optional Side-Effect)
+        if: ${{ !inputs.dry_run && inputs.dispatch_deployment && vars.DEPLOYMENT_REPO != '' }}
+        env:
+          DEPLOY_REPOSITORY: ${{ vars.DEPLOYMENT_REPO }}
+          DEPLOY_ACCESS_TOKEN: ${{ secrets.DEPLOY_DISPATCH_TOKEN }}
+        run: |
+          echo "[info] Dispatching release-promoted event to $DEPLOY_REPOSITORY..."
+          DISPATCH_RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $DEPLOY_ACCESS_TOKEN" \
+            "https://api.github.com/repos/$DEPLOY_REPOSITORY/dispatches" \
+            -d "{\"event_type\": \"release-promoted\", \"client_payload\": {\"tag\": \"${{ steps.bump.outputs.tag_name }}\", \"channel\": \"${{ inputs.release_channel }}\"}}")
+
+          if [ "$DISPATCH_RESPONSE" -eq 204 ]; then
+            echo "[info] Deployment dispatch succeeded (HTTP 204)."
+          else
+            echo "[warn] Deployment dispatch responded with HTTP $DISPATCH_RESPONSE. Verify DEPLOY_DISPATCH_TOKEN and DEPLOYMENT_REPO."
+          fi

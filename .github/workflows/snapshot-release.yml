@@ -1,0 +1,80 @@
+name: Snapshot Pre-Release
+
+on:
+  push:
+    branches:
+      - master
+      - main
+      - dev
+    paths-ignore:
+      - "**.md"
+      - ".github/workflows/manual-release.yml"
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: snapshot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  snapshot:
+    name: Build and Publish Snapshot
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Compute Snapshot Metadata
+        id: meta
+        run: |
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+
+          # Resolve base version from latest git tag first, then package.json / VERSION, fallback to 0.1.0
+          LATEST_GIT_TAG=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          if [ -n "$LATEST_GIT_TAG" ]; then
+            BASE_VERSION="${LATEST_GIT_TAG#v}"
+          elif [ -f "package.json" ]; then
+            BASE_VERSION=$(node -p "require('./package.json').version")
+          elif [ -f "VERSION" ]; then
+            BASE_VERSION=$(cat VERSION | tr -d '[:space:]')
+          else
+            BASE_VERSION="0.1.0"
+          fi
+
+          SNAPSHOT_TAG="v${BASE_VERSION#v}-snapshot.${SHORT_SHA}"
+          echo "snapshot_tag=$SNAPSHOT_TAG" >> "$GITHUB_OUTPUT"
+          echo "[info] Computed snapshot tag: $SNAPSHOT_TAG"
+
+      # Placeholder: Build container or bundle artifact here if applicable
+      # e.g. docker build -t ghcr.io/${{ github.repository }}:${{ steps.meta.outputs.short_sha }} .
+
+      - name: Publish GitHub Snapshot Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.snapshot_tag }}
+          name: "Snapshot: ${{ steps.meta.outputs.snapshot_tag }}"
+          prerelease: true
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # ---------------------------------------------------------
+      # Optional Side-Effect: Dispatch to Preview / Dev Deployment
+      # ---------------------------------------------------------
+      - name: Dispatch Dev/Preview Deployment (Optional Side-Effect)
+        if: ${{ vars.DEPLOYMENT_REPO != '' }}
+        env:
+          DEPLOY_REPOSITORY: ${{ vars.DEPLOYMENT_REPO }}
+          DEPLOY_ACCESS_TOKEN: ${{ secrets.DEPLOY_DISPATCH_TOKEN }}
+        run: |
+          echo "[info] Dispatching snapshot-deployed event to $DEPLOY_REPOSITORY for dev/preview environment..."
+          curl -s -o /dev/null -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $DEPLOY_ACCESS_TOKEN" \
+            "https://api.github.com/repos/$DEPLOY_REPOSITORY/dispatches" \
+            -d "{\"event_type\": \"snapshot-deployed\", \"client_payload\": {\"tag\": \"${{ steps.meta.outputs.snapshot_tag }}\", \"sha\": \"${{ steps.meta.outputs.short_sha }}\", \"branch\": \"${{ github.ref_name }}\"}}"

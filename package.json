@@ -1,0 +1,12 @@
+{
+  "name": "churma-deployment-template",
+  "version": "0.1.0",
+  "description": "Standardized GitHub Actions Release and GitOps Deployment Template",
+  "type": "module",
+  "scripts": {
+    "release:title": "node .github/scripts/generate-release-title.js"
+  },
+  "devDependencies": {
+    "commit-and-tag-version": "^12.5.0"
+  }
+}

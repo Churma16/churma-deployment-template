@@ -1,0 +1,54 @@
+name: GitOps VPS Deployment Receiver
+
+# This workflow lives in your dedicated deployment repository
+# (e.g. cost-per-use-deployment, cerascan-deployment, wallet-mcp-deployment)
+on:
+  repository_dispatch:
+    types:
+      - release-promoted   # Production trigger from manual-release.yml
+      - snapshot-deployed  # Dev/Preview trigger from snapshot-release.yml
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: "Target version or tag to manually deploy"
+        required: true
+        default: "latest"
+
+jobs:
+  deploy:
+    name: Deploy Container to VPS
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Deployment Configurations
+        uses: actions/checkout@v7
+
+      - name: Determine Deployment Image Tag
+        id: target
+        run: |
+          if [ "${{ github.event_name }}" == "repository_dispatch" ]; then
+            IMAGE_TAG="${{ github.event.client_payload.tag }}"
+            ENV_CHANNEL="${{ github.event.client_payload.channel || 'preview' }}"
+          else
+            IMAGE_TAG="${{ inputs.target_tag }}"
+            ENV_CHANNEL="manual"
+          fi
+          echo "tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+          echo "channel=$ENV_CHANNEL" >> "$GITHUB_OUTPUT"
+          echo "[info] Target deployment image tag: $IMAGE_TAG on channel: $ENV_CHANNEL"
+
+      - name: Deploy Service via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          DEPLOY_TAG: ${{ steps.target.outputs.tag }}
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          envs: DEPLOY_TAG
+          script: |
+            echo "[deploy] Pulling and updating container image: $DEPLOY_TAG"
+            # Example Docker Compose deployment:
+            # cd /opt/apps/my-service
+            # export APP_IMAGE_TAG="$DEPLOY_TAG"
+            # docker compose pull
+            # docker compose up -d --remove-orphans
