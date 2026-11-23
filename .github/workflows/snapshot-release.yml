@@ -34,19 +34,20 @@ jobs:
           SHORT_SHA=$(git rev-parse --short HEAD)
           echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
 
-          # Resolve base version from latest git tag first, then package.json / VERSION, fallback to 0.1.0
-          LATEST_GIT_TAG=$(git describe --tags --abbrev=0 2>/dev/null || true)
-          if [ -n "$LATEST_GIT_TAG" ]; then
-            BASE_VERSION="${LATEST_GIT_TAG#v}"
+          # 1. Prioritize official SemVer release tag (strictly vX.Y.Z, excluding snapshots/prereleases)
+          LATEST_OFFICIAL_TAG=$(git tag -l "v*" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)
+
+          if [ -n "$LATEST_OFFICIAL_TAG" ]; then
+            BASE_VERSION="${LATEST_OFFICIAL_TAG#v}"
           elif [ -f "package.json" ]; then
-            BASE_VERSION=$(node -p "require('./package.json').version")
+            BASE_VERSION=$(node -p "require('./package.json').version.replace(/^v/, '').split('-')[0]")
           elif [ -f "VERSION" ]; then
-            BASE_VERSION=$(cat VERSION | tr -d '[:space:]')
+            BASE_VERSION=$(cat VERSION | tr -d '[:space:]' | sed 's/^v//' | cut -d'-' -f1)
           else
             BASE_VERSION="0.1.0"
           fi
 
-          SNAPSHOT_TAG="v${BASE_VERSION#v}-snapshot.${SHORT_SHA}"
+          SNAPSHOT_TAG="v${BASE_VERSION}-snapshot.${SHORT_SHA}"
           echo "snapshot_tag=$SNAPSHOT_TAG" >> "$GITHUB_OUTPUT"
           echo "[info] Computed snapshot tag: $SNAPSHOT_TAG"
 

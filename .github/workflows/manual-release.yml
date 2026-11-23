@@ -49,6 +49,8 @@ jobs:
   release:
     name: Cut Release
     runs-on: ubuntu-latest
+    env:
+      DEPLOY_ACCESS_TOKEN: ${{ secrets.DEPLOY_DISPATCH_TOKEN }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7
