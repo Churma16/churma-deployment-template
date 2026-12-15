@@ -31,7 +31,8 @@ manual-release.yml (workflow_dispatch)
    │
    ├─► 3. Single-Run Release Publishing (Zero PAT Tokens)
    │      ├─ Pushes immutable Git Tag via default GITHUB_TOKEN
-   │      └─ Publishes Official GitHub Release with native changelog
+   │      └─ Publishes Official GitHub Release with the grouped
+   │         CHANGELOG.md section (### Features / ### Bug Fixes)
    │
    └─► 4. [Side-Effect Hook] GitOps Deployment Dispatch
           └─ Webhook dispatch to dedicated deployment repository
@@ -64,8 +65,16 @@ Executed on-demand when accumulated features are ready for a production or miles
 
 **Key Features:**
 - **Manual Title Bypass**: Set `release_title` in the dispatch dialog to bypass the LLM entirely (zero token consumption, zero network latency).
-- **Fail-Closed LLM Synthesis**: If `release_title` is omitted, the workflow invokes `.github/scripts/generate-release-title.js`. If OpenRouter is down, the API key is missing, or rate limits occur, the workflow **fails closed** (exit 1), preventing broken or half-published releases.
+- **Fail-Closed LLM Synthesis**: If `release_title` is omitted, the workflow invokes `.github/scripts/generate-release-title.mjs`. If the endpoint is down, the API key is missing, a title is empty, or rate limits occur, the workflow **fails closed** (exit 1), preventing broken or half-published releases.
+- **Provider-Agnostic Titles**: The script posts to `${RELEASE_TITLE_BASE_URL}/chat/completions`, so any OpenAI-compatible gateway works (OpenRouter is the default when the variable is unset). It sends `stream: false` because some gateways stream by default and an SSE body breaks JSON parsing.
+- **Snapshot-Aware Commit Range**: The title is synthesised from commits since the latest **official** `vX.Y.Z` tag. `git describe` is deliberately not used: the snapshot track tags every push, so the nearest tag would always sit on `HEAD` and the range would be empty.
+- **Grouped Release Notes**: The bump already writes a `### Features` / `### Bug Fixes` section into `CHANGELOG.md`, even under `--skip.commit`. `extract-release-notes.mjs` publishes that section through `body_path`, so releases read better than GitHub's flat `## What's Changed` PR list. The step runs before the tag is pushed, so an unparsable section fails while nothing is published yet, and it also runs on a dry run to validate the section without publishing.
 - **Dynamic Channels**: Select `stable`, `alpha`, or `beta`. No hardcoded `--prerelease` flags inside scripts.
+- **Branch Guard**: A tag may only be cut from the repository's default branch, read from `github.event.repository.default_branch` so a repo that copies this workflow does not inherit a branch name from this one. Any other ref fails with an explicit error rather than a skipped job, which would show up as a green run with no explanation.
+- **Version Re-Seed and Tag Guard**: Git tags are the version source of truth. Because the bump runs with `--skip.commit`, the version it writes is never committed back, so each run re-seeds `package.json` (or `VERSION`, whichever the repo uses) from the latest official `vX.Y.Z` tag first. A tag that already exists is refused instead of republished. `release_channel` and `bump_type` are validated against an allowlist, since a dispatch sent through the API is not restricted to the `options` list.
+- **Strict Shell**: Every `run` block opens with `set -euo pipefail`, so an unset variable or a failing pipe stops the step instead of passing silently.
+- **Safe Dispatch**: The optional deployment dispatch swallows transport errors (`|| DISPATCH_RESPONSE="000"`) and compares the response as a string, so a rollout-side problem can never fail a release whose tag and GitHub Release are already published. `DEPLOY_DISPATCH_TOKEN` is scoped to that one step.
+- **Pinned Release Tool**: `commit-and-tag-version@13` is pinned so an upstream major cannot change the version maths mid-release.
 - **Zero PAT Overhead**: Runs bumping, tagging, and GitHub Release creation in a single job using the native `GITHUB_TOKEN` with `contents: write`.
 
 ### 2. `snapshot-release.yml`
@@ -90,13 +99,19 @@ Place this workflow in your dedicated deployment repository (e.g. `cost-per-use-
 Copy the following files into your application repository:
 - `.github/workflows/manual-release.yml`
 - `.github/workflows/snapshot-release.yml`
-- `.github/scripts/generate-release-title.js`
+- `.github/scripts/generate-release-title.mjs`
+- `.github/scripts/extract-release-notes.mjs`
+
+The scripts use the `.mjs` extension on purpose: `.js` would be loaded as CommonJS in a repository whose `package.json` sets `"type": "commonjs"`, and the `import` statements would fail.
 
 ### Step 2: Configure Secrets and Variables
 
 | Name | Type | Scope | Description |
 | :--- | :--- | :--- | :--- |
-| `OPENROUTER_API_KEY` | Secret | Optional | Required only if using LLM release title synthesis without manual bypass. |
+| `RELEASE_TITLE_API_KEY` | Secret | Optional | Required only if using LLM release title synthesis without manual bypass. Key for whichever gateway `RELEASE_TITLE_BASE_URL` points at. |
+| `RELEASE_TITLE_BASE_URL` | Variable | Optional | Base URL of an OpenAI-compatible endpoint, e.g. `https://gateway.example.com/v1`. Unset means `https://openrouter.ai/api/v1`. |
+| `RELEASE_TITLE_MODEL` | Variable | Optional | Model id sent to that endpoint. Unset means `meta-llama/llama-3.3-70b-instruct:free`. |
+| `RELEASE_TITLE_TIMEOUT_MS` | Variable | Optional | Request timeout in milliseconds, covering both the response headers and the body. Unset means `30000`. |
 | `DEPLOY_DISPATCH_TOKEN` | Secret | Optional | Personal access token or GitHub App token with `repo` scope to dispatch to deployment repos. |
 | `DEPLOYMENT_REPO` | Variable | Optional | Full repository name for GitOps dispatch (e.g. `Churma16/my-app-deployment`). |
 
