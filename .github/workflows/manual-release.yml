@@ -49,9 +49,25 @@ jobs:
   release:
     name: Cut Release
     runs-on: ubuntu-latest
-    env:
-      DEPLOY_ACCESS_TOKEN: ${{ secrets.DEPLOY_DISPATCH_TOKEN }}
     steps:
+      # A release tag must be cut from the default branch: workflow_dispatch lets
+      # the operator pick any branch, and the tag would be pushed from it. The
+      # default branch is read from the event rather than hardcoded, so a repo that
+      # copies this workflow does not inherit a branch name from this one. This is an
+      # explicit failure rather than a job-level if, because a skipped job shows up as
+      # a green run with no explanation of why nothing happened.
+      - name: Verify Release Branch
+        env:
+          CURRENT_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ "$CURRENT_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "[error] Releases must be cut from $DEFAULT_BRANCH, but this run is on $CURRENT_REF." >&2
+            exit 1
+          fi
+          echo "[info] Releasing from $CURRENT_REF"
+
       - name: Checkout Code
         uses: actions/checkout@v7
         with:
@@ -69,23 +85,37 @@ jobs:
         id: title_resolver
         env:
           USER_CUSTOM_TITLE: ${{ inputs.release_title }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          RELEASE_TITLE_API_KEY: ${{ secrets.RELEASE_TITLE_API_KEY }}
+          RELEASE_TITLE_BASE_URL: ${{ vars.RELEASE_TITLE_BASE_URL }}
+          RELEASE_TITLE_MODEL: ${{ vars.RELEASE_TITLE_MODEL }}
+          RELEASE_TITLE_TIMEOUT_MS: ${{ vars.RELEASE_TITLE_TIMEOUT_MS }}
         run: |
+          set -euo pipefail
+
           if [ -n "$USER_CUSTOM_TITLE" ]; then
             echo "[info] User provided custom title. Bypassing LLM call."
+            # Collapse to a single line: the heredoc delimiter below is a fixed
+            # `EOF`, so a title containing that exact line would end the value
+            # early and inject into $GITHUB_OUTPUT.
+            USER_CUSTOM_TITLE=$(printf '%s' "$USER_CUSTOM_TITLE" | tr '\r\n' '  ')
+
+            if [ "$USER_CUSTOM_TITLE" = "EOF" ]; then
+              echo "[error] A release title of EOF collides with the output delimiter." >&2
+              exit 1
+            fi
+
             echo "final_title<<EOF" >> "$GITHUB_OUTPUT"
             echo "$USER_CUSTOM_TITLE" >> "$GITHUB_OUTPUT"
             echo "EOF" >> "$GITHUB_OUTPUT"
           else
             echo "[info] Custom title empty. Invoking LLM for release title synthesis..."
-            if [ -z "$OPENROUTER_API_KEY" ]; then
-              echo "[error] OPENROUTER_API_KEY is not configured and no custom title was provided." >&2
+            if [ -z "$RELEASE_TITLE_API_KEY" ]; then
+              echo "[error] RELEASE_TITLE_API_KEY is not configured and no custom title was provided." >&2
               echo "[error] Fail-closed: release aborted. Please provide a custom title or set the secret." >&2
               exit 1
             fi
 
-            set -e
-            AI_TITLE=$(node .github/scripts/generate-release-title.js)
+            AI_TITLE=$(node .github/scripts/generate-release-title.mjs)
 
             if [ -z "$AI_TITLE" ]; then
               echo "[error] LLM failed to produce a valid release title." >&2
@@ -103,18 +133,69 @@ jobs:
       # ---------------------------------------------------------
       - name: Calculate Next Version
         id: bump
+        env:
+          RELEASE_CHANNEL: ${{ inputs.release_channel }}
+          BUMP_TYPE: ${{ inputs.bump_type }}
         run: |
+          set -euo pipefail
+
+          # workflow_dispatch sent through the API is not restricted to the
+          # `options` list, so validate before these reach the CLI as arguments.
+          case "$RELEASE_CHANNEL" in
+            stable|alpha|beta) ;;
+            *)
+              echo "[error] Unsupported release_channel: $RELEASE_CHANNEL" >&2
+              exit 1
+              ;;
+          esac
+
+          case "$BUMP_TYPE" in
+            auto|patch|minor|major) ;;
+            *)
+              echo "[error] Unsupported bump_type: $BUMP_TYPE" >&2
+              exit 1
+              ;;
+          esac
+
+          # Git tags are the version source of truth. The bump below runs with
+          # --skip.commit, so the version written into package.json or VERSION is
+          # never committed back; a later run would start from the stale committed
+          # version and resolve the same tag again. Re-seed from the latest tag,
+          # whichever of the two version files this repo happens to use.
+          LATEST_OFFICIAL_TAG=$(git tag -l "v*" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)
+          if [ -n "$LATEST_OFFICIAL_TAG" ]; then
+            BASE_VERSION="${LATEST_OFFICIAL_TAG#v}"
+            if [ -f "package.json" ]; then
+              echo "[info] Seeding package.json version from $LATEST_OFFICIAL_TAG -> $BASE_VERSION"
+              node --input-type=commonjs -e '
+                const fs = require("fs");
+                const manifest = JSON.parse(fs.readFileSync("package.json", "utf8"));
+                manifest.version = process.argv[1];
+                fs.writeFileSync("package.json", JSON.stringify(manifest, null, 2) + "\n");
+              ' "$BASE_VERSION"
+            else
+              echo "[info] Seeding VERSION from $LATEST_OFFICIAL_TAG -> $BASE_VERSION"
+              printf '%s\n' "$BASE_VERSION" > VERSION
+            fi
+          else
+            echo "[info] No official semver tag yet; using the committed version file."
+          fi
+
           PRERELEASE_FLAG=""
-          if [ "${{ inputs.release_channel }}" != "stable" ]; then
-            PRERELEASE_FLAG="--prerelease ${{ inputs.release_channel }}"
+          if [ "$RELEASE_CHANNEL" != "stable" ]; then
+            PRERELEASE_FLAG="--prerelease $RELEASE_CHANNEL"
           fi
 
           BUMP_FLAG=""
-          if [ "${{ inputs.bump_type }}" != "auto" ]; then
-            BUMP_FLAG="--release-as ${{ inputs.bump_type }}"
+          if [ "$BUMP_TYPE" != "auto" ]; then
+            BUMP_FLAG="--release-as $BUMP_TYPE"
           fi
 
-          npx -y commit-and-tag-version $PRERELEASE_FLAG $BUMP_FLAG --skip.commit --skip.tag
+          # Word splitting is intentional: each flag variable holds either zero
+          # or two arguments, and quoting them would pass "--prerelease alpha"
+          # through as one broken argument.
+          # shellcheck disable=SC2086
+          npx -y commit-and-tag-version@13 $PRERELEASE_FLAG $BUMP_FLAG --skip.commit --skip.tag
 
           if [ -f "package.json" ]; then
             RESOLVED_VERSION=$(node -p "require('./package.json').version")
@@ -126,15 +207,32 @@ jobs:
           fi
 
           RESOLVED_TAG="v${RESOLVED_VERSION#v}"
+
+          # Fail closed instead of republishing an existing tag.
+          if git rev-parse -q --verify "refs/tags/$RESOLVED_TAG" >/dev/null; then
+            echo "[error] Tag $RESOLVED_TAG already exists. Choose an explicit bump_type." >&2
+            exit 1
+          fi
+
           echo "tag_name=$RESOLVED_TAG" >> "$GITHUB_OUTPUT"
-          echo "[info] Target Release Tag: $RESOLVED_TAG"
+          echo "[info] Target release tag: $RESOLVED_TAG"
 
       # ---------------------------------------------------------
       # 3. Create Tag and Publish Official GitHub Release
       # ---------------------------------------------------------
+      # The body is built from the CHANGELOG.md the bump already wrote, and it is
+      # built before the tag is pushed, so an unparsable section fails while nothing
+      # is published yet. It runs on a dry run too, where it validates the section
+      # without publishing anything.
+      - name: Extract Release Notes from Changelog
+        env:
+          RELEASE_TAG: ${{ steps.bump.outputs.tag_name }}
+        run: node .github/scripts/extract-release-notes.mjs
+
       - name: Push Git Tag
         if: ${{ !inputs.dry_run }}
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "${{ steps.bump.outputs.tag_name }}" -m "Release ${{ steps.bump.outputs.tag_name }}"
@@ -148,7 +246,7 @@ jobs:
         with:
           tag_name: ${{ steps.bump.outputs.tag_name }}
           name: "${{ steps.bump.outputs.tag_name }} - ${{ steps.title_resolver.outputs.final_title }}"
-          generate_release_notes: true
+          body_path: release-notes.md
           prerelease: ${{ inputs.release_channel != 'stable' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -162,15 +260,24 @@ jobs:
           DEPLOY_REPOSITORY: ${{ vars.DEPLOYMENT_REPO }}
           DEPLOY_ACCESS_TOKEN: ${{ secrets.DEPLOY_DISPATCH_TOKEN }}
         run: |
+          set -euo pipefail
+
           echo "[info] Dispatching release-promoted event to $DEPLOY_REPOSITORY..."
+
+          # A rollout-side problem must never fail a release, so swallow every
+          # transport error here. Without the `|| assignment` fallback, curl
+          # exiting non-zero would abort this step under `set -e`, failing the
+          # run after the tag and GitHub Release were already published.
           DISPATCH_RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer $DEPLOY_ACCESS_TOKEN" \
             "https://api.github.com/repos/$DEPLOY_REPOSITORY/dispatches" \
-            -d "{\"event_type\": \"release-promoted\", \"client_payload\": {\"tag\": \"${{ steps.bump.outputs.tag_name }}\", \"channel\": \"${{ inputs.release_channel }}\"}}")
+            -d "{\"event_type\": \"release-promoted\", \"client_payload\": {\"tag\": \"${{ steps.bump.outputs.tag_name }}\", \"channel\": \"${{ inputs.release_channel }}\"}}") || DISPATCH_RESPONSE="000"
 
-          if [ "$DISPATCH_RESPONSE" -eq 204 ]; then
+          # String comparison, not -eq: a non-numeric response must warn, not
+          # raise "integer expression expected" and abort the step.
+          if [ "$DISPATCH_RESPONSE" = "204" ]; then
             echo "[info] Deployment dispatch succeeded (HTTP 204)."
           else
-            echo "[warn] Deployment dispatch responded with HTTP $DISPATCH_RESPONSE. Verify DEPLOY_DISPATCH_TOKEN and DEPLOYMENT_REPO."
+            echo "[warn] Deployment dispatch did not return HTTP 204 (got: $DISPATCH_RESPONSE). Verify DEPLOY_DISPATCH_TOKEN and DEPLOYMENT_REPO." >&2
           fi
